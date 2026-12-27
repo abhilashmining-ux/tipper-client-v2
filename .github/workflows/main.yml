@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unzip Project
+      - name: Unzip & Patch for Firebase
         run: |
           unzip -o tipper-client-v2.zip
           python3 - << 'EOF'
@@ -26,6 +26,303 @@ jobs:
               'tvLiveInfo.text = "Sent: $sent   |   Offline Queue: $queued\\nLast GPS: $lastCoords\\nLast Time: $lastTime\\nServer: $lastResult"'
           )
           open(p, "w", encoding="utf-8").write(s)
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/tippertracking/client/TrackingService.kt
+          package com.tippertracking.client
+
+          import android.Manifest
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import android.location.Location
+          import android.os.BatteryManager
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.PowerManager
+          import androidx.core.app.NotificationCompat
+          import androidx.core.content.ContextCompat
+          import com.google.android.gms.location.FusedLocationProviderClient
+          import com.google.android.gms.location.LocationCallback
+          import com.google.android.gms.location.LocationRequest
+          import com.google.android.gms.location.LocationResult
+          import com.google.android.gms.location.LocationServices
+          import com.google.android.gms.location.Priority
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.OutputStreamWriter
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.concurrent.Executors
+
+          class TrackingService : Service() {
+
+              companion object {
+                  @Volatile
+                  var isRunning: Boolean = false
+                  private const val CHANNEL_ID = "tipper_tracking_channel"
+                  private const val NOTIF_ID = 1001
+                  private const val MAX_QUEUE = 500
+              }
+
+              private val prefs by lazy { getSharedPreferences("tipper_client", Context.MODE_PRIVATE) }
+              private lateinit var fusedClient: FusedLocationProviderClient
+              private var wakeLock: PowerManager.WakeLock? = null
+              private val executor = Executors.newSingleThreadExecutor()
+
+              private val locationCallback = object : LocationCallback() {
+                  override fun onLocationResult(result: LocationResult) {
+                      for (loc in result.locations) {
+                          handleLocation(loc)
+                      }
+                  }
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  fusedClient = LocationServices.getFusedLocationProviderClient(this)
+                  createNotificationChannel()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val hasFine = ContextCompat.checkSelfPermission(
+                      this, Manifest.permission.ACCESS_FINE_LOCATION
+                  ) == PackageManager.PERMISSION_GRANTED
+                  val hasCoarse = ContextCompat.checkSelfPermission(
+                      this, Manifest.permission.ACCESS_COARSE_LOCATION
+                  ) == PackageManager.PERMISSION_GRANTED
+
+                  if (!hasFine && !hasCoarse) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  val notification = buildNotification("Tracking active in background")
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+                  } else {
+                      startForeground(NOTIF_ID, notification)
+                  }
+
+                  isRunning = true
+                  acquireWakeLock()
+                  startLocationUpdates()
+                  return START_STICKY
+              }
+
+              private fun acquireWakeLock() {
+                  try {
+                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                      if (wakeLock == null) {
+                          wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TipperClient::GpsWakeLock")
+                      }
+                      if (wakeLock?.isHeld == false) {
+                          wakeLock?.acquire(12 * 60 * 60 * 1000L)
+                      }
+                  } catch (_: Throwable) {}
+              }
+
+              private fun startLocationUpdates() {
+                  try {
+                      val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 10_000L)
+                          .setMinUpdateIntervalMillis(5_000L)
+                          .setWaitForAccurateLocation(false)
+                          .build()
+                      fusedClient.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
+                  } catch (e: SecurityException) {
+                      prefs.edit().putString("lastResult", "Location permission denied").apply()
+                      stopSelf()
+                  }
+              }
+
+              private fun handleLocation(loc: Location) {
+                  val serverUrl = (prefs.getString("serverUrl", "") ?: "").trim().trimEnd('/')
+                  val identifier = (prefs.getString("identifier", "") ?: "").trim()
+                  val name = (prefs.getString("name", identifier) ?: identifier).trim().ifEmpty { identifier }
+                  if (serverUrl.isEmpty() || identifier.isEmpty()) return
+
+                  val latStr = String.format(Locale.US, "%.6f", loc.latitude)
+                  val lonStr = String.format(Locale.US, "%.6f", loc.longitude)
+                  val accStr = String.format(Locale.US, "%.1f", loc.accuracy)
+                  val speedKmh = Math.round(loc.speed * 3.6 * 10.0) / 10.0
+                  val batt = getBatteryLevel()
+                  val nowMs = loc.time
+                  val nowStr = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+
+                  prefs.edit()
+                      .putString("lastCoords", "$latStr, $lonStr (±${accStr}m)")
+                      .putString("lastTime", nowStr)
+                      .apply()
+
+                  val isFirebase = serverUrl.contains("firebasedatabase.app") || serverUrl.contains("firebaseio.com")
+
+                  executor.execute {
+                      if (isFirebase) {
+                          val safeId = URLEncoder.encode(identifier.replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_").replace("/", "_"), "UTF-8")
+                          val devJson = JSONObject().apply {
+                              put("id", identifier)
+                              put("name", name)
+                              put("lat", loc.latitude)
+                              put("lon", loc.longitude)
+                              put("speedKmh", speedKmh)
+                              put("bearing", loc.bearing.toDouble())
+                              put("altitude", loc.altitude)
+                              put("accuracy", loc.accuracy.toDouble())
+                              put("batt", batt)
+                              put("lastTs", nowMs)
+                          }.toString()
+
+                          val histJson = JSONObject().apply {
+                              put("lat", loc.latitude)
+                              put("lon", loc.longitude)
+                              put("speedKmh", speedKmh)
+                              put("ts", nowMs)
+                          }.toString()
+
+                          val ok1 = sendHttp("PUT", "$serverUrl/devices/$safeId.json", devJson)
+                          val ok2 = sendHttp("POST", "$serverUrl/history/$safeId.json", histJson)
+                          if (ok1 && ok2) {
+                              val sent = prefs.getInt("sentCount", 0) + 1
+                              prefs.edit().putInt("sentCount", sent).putString("lastResult", "OK (200 Firebase)").apply()
+                              flushQueue()
+                          } else {
+                              enqueue("POST", "$serverUrl/history/$safeId.json", histJson)
+                          }
+                      } else {
+                          val speedKnots = String.format(Locale.US, "%.2f", loc.speed * 1.943844)
+                          val bearing = String.format(Locale.US, "%.1f", loc.bearing)
+                          val alt = String.format(Locale.US, "%.1f", loc.altitude)
+                          val tsSec = nowMs / 1000L
+                          val encId = URLEncoder.encode(identifier, "UTF-8")
+                          val sep = if (serverUrl.contains("?")) "&" else "?"
+                          val fullUrl = "$serverUrl${sep}id=$encId&lat=$latStr&lon=$lonStr&timestamp=$tsSec&speed=$speedKnots&bearing=$bearing&altitude=$alt&accuracy=$accStr&batt=$batt"
+                          if (sendHttp("GET", fullUrl, "")) {
+                              val sent = prefs.getInt("sentCount", 0) + 1
+                              prefs.edit().putInt("sentCount", sent).putString("lastResult", "OK (200)").apply()
+                              flushQueue()
+                          } else {
+                              enqueue("GET", fullUrl, "")
+                          }
+                      }
+                  }
+              }
+
+              private fun sendHttp(method: String, urlString: String, body: String): Boolean {
+                  var conn: HttpURLConnection? = null
+                  return try {
+                      conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                          requestMethod = method
+                          connectTimeout = 10_000
+                          readTimeout = 10_000
+                          if (method == "PUT" || method == "POST") {
+                              doOutput = true
+                              setRequestProperty("Content-Type", "application/json")
+                              OutputStreamWriter(outputStream, Charsets.UTF_8).use {
+                                  it.write(body)
+                                  it.flush()
+                              }
+                          }
+                      }
+                      val code = conn.responseCode
+                      if (code in 200..299) {
+                          true
+                      } else {
+                          prefs.edit().putString("lastResult", "HTTP $code").apply()
+                          false
+                      }
+                  } catch (e: Throwable) {
+                      prefs.edit().putString("lastResult", "Offline: ${e.javaClass.simpleName}").apply()
+                      false
+                  } finally {
+                      conn?.disconnect()
+                  }
+              }
+
+              private fun enqueue(method: String, url: String, body: String) {
+                  val raw = prefs.getString("offlineQueueV2", "[]") ?: "[]"
+                  val arr = try { JSONArray(raw) } catch (_: Throwable) { JSONArray() }
+                  arr.put(JSONObject().put("m", method).put("u", url).put("b", body))
+                  val trimmed = JSONArray()
+                  val start = if (arr.length() > MAX_QUEUE) arr.length() - MAX_QUEUE else 0
+                  for (i in start until arr.length()) trimmed.put(arr.get(i))
+                  prefs.edit().putString("offlineQueueV2", trimmed.toString()).putInt("queuedCount", trimmed.length()).apply()
+              }
+
+              private fun flushQueue() {
+                  val raw = prefs.getString("offlineQueueV2", "[]") ?: "[]"
+                  val arr = try { JSONArray(raw) } catch (_: Throwable) { return }
+                  if (arr.length() == 0) {
+                      prefs.edit().putInt("queuedCount", 0).apply()
+                      return
+                  }
+                  var idx = 0
+                  var sentExtra = 0
+                  while (idx < arr.length() && idx < 20) {
+                      val obj = arr.optJSONObject(idx) ?: break
+                      if (sendHttp(obj.optString("m", "GET"), obj.optString("u", ""), obj.optString("b", ""))) {
+                          idx++
+                          sentExtra++
+                      } else {
+                          break
+                      }
+                  }
+                  val remaining = JSONArray()
+                  for (i in idx until arr.length()) remaining.put(arr.get(i))
+                  val sent = prefs.getInt("sentCount", 0) + sentExtra
+                  prefs.edit().putString("offlineQueueV2", remaining.toString()).putInt("queuedCount", remaining.length()).putInt("sentCount", sent).apply()
+              }
+
+              private fun getBatteryLevel(): Int {
+                  return try {
+                      val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                      val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                      val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+                      if (level >= 0 && scale > 0) (level * 100) / scale else -1
+                  } catch (_: Throwable) { -1 }
+              }
+
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel(CHANNEL_ID, "Tipper GPS Tracking", NotificationManager.IMPORTANCE_LOW)
+                      getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+                  }
+              }
+
+              private fun buildNotification(text: String): Notification {
+                  val openIntent = Intent(this, MainActivity::class.java)
+                  val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+                  val pending = PendingIntent.getActivity(this, 0, openIntent, flags)
+                  return NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle("Tipper Tracking Client")
+                      .setContentText(text)
+                      .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+                      .setOngoing(true)
+                      .setContentIntent(pending)
+                      .build()
+              }
+
+              override fun onDestroy() {
+                  isRunning = false
+                  try { fusedClient.removeLocationUpdates(locationCallback) } catch (_: Throwable) {}
+                  try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Throwable) {}
+                  executor.shutdownNow()
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
           EOF
 
       - name: Set up JDK 17
