@@ -12,7 +12,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Unzip Project
-        run: unzip -o tipper-client-v2.zip
+        run: |
+          unzip -o tipper-client-v2.zip
+          python3 - << 'EOF'
+          p = "app/src/main/java/com/tippertracking/client/MainActivity.kt"
+          s = open(p, "r", encoding="utf-8").read()
+          s = s.replace(
+              'text = "CRASH DETAILS:\n\n${e.javaClass.simpleName}: ${e.message}"',
+              'text = "CRASH DETAILS:\\n\\n${e.javaClass.simpleName}: ${e.message}"'
+          )
+          s = s.replace(
+              'tvLiveInfo.text = "Sent: $sent   |   Offline Queue: $queued\nLast GPS: $lastCoords\nLast Time: $lastTime\nServer: $lastResult"',
+              'tvLiveInfo.text = "Sent: $sent   |   Offline Queue: $queued\\nLast GPS: $lastCoords\\nLast Time: $lastTime\\nServer: $lastResult"'
+          )
+          open(p, "w", encoding="utf-8").write(s)
+          EOF
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
